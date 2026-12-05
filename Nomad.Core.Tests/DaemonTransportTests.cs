@@ -224,6 +224,78 @@ public sealed class DaemonTransportTests
         Assert.NotNull(hub);
     }
 
+    [Fact]
+    public async Task External_prompt_and_mobile_session_activity_push_to_connected_desktop_client()
+    {
+        var pipeName = "nomad-daemon-test-" + Guid.NewGuid().ToString("N")[..12];
+        var backend = new FakeDaemonBackend();
+        await using var serverHost = new SessionHost(backendFactory: _ => backend);
+        await using var server = new DaemonPipeServer(serverHost, pipeName);
+        server.Start();
+
+        await using var client = new DaemonSessionHost(pipeName);
+        var activityTcs = new TaskCompletionSource<DaemonSessionActivityPayload>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.SessionActivityReceived += a =>
+        {
+            if (a.Key == "mobile-chat-1" && a.IsTurnRunning)
+            {
+                activityTcs.TrySetResult(a);
+            }
+        };
+
+        await client.ConnectAsync().WaitAsync(TimeSpan.FromSeconds(3));
+
+        // Simulate mobile starting a session directly in the daemon while desktop is already connected.
+        var runtime = (SessionRuntime)serverHost.GetOrCreate("mobile-chat-1", AgentBackends.ClaudeCode);
+        await runtime.EnsureStartedAsync(new AgentStartOptions { WorkingDirectory = "E:/Work", ResumeSessionId = "sess-mobile-1" });
+        backend.Emit(new SessionStartedEvent("sess-mobile-1", "opus", "E:/Work", "default", [], "1.0"));
+
+        // Mobile sends a prompt through EnqueueOrSendAsync.
+        var queued = await runtime.EnqueueOrSendAsync("Hello from phone", from: "Mobile");
+        Assert.False(queued);
+
+        // Desktop client must receive the pushed session_activity notification without polling.
+        var activity = await activityTcs.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal("mobile-chat-1", activity.Key);
+        Assert.Equal("sess-mobile-1", activity.SessionId);
+        Assert.True(activity.IsProcessRunning);
+        Assert.True(activity.IsTurnRunning);
+
+        // Desktop attaches mid-turn and receives the buffered RemotePromptEvent for the phone prompt.
+        var (proxy, snapshot) = await client.AttachAsync("mobile-chat-1", AgentBackends.ClaudeCode).WaitAsync(TimeSpan.FromSeconds(3));
+        var remotePrompt = Assert.Single(snapshot.BufferedEvents.Select(e => e.Event).OfType<RemotePromptEvent>());
+        Assert.Equal("Hello from phone", remotePrompt.Text);
+        Assert.False(string.IsNullOrWhiteSpace(remotePrompt.Uuid));
+
+        // SessionTranscript must not duplicate the user entry.
+        var page = runtime.Transcript.GetPage(null, 20, "working", 0);
+        var userEntries = page.Entries.Where(e => e.Kind == "user").ToList();
+        Assert.Single(userEntries);
+        Assert.Equal("Hello from phone", userEntries[0].Text);
+
+        // A second phone prompt while desktop is already attached streams live as RemotePromptEvent.
+        backend.Emit(new TurnCompletedEvent(new TurnResult { ContextTokens = 100 }));
+        var livePromptTcs = new TaskCompletionSource<RemotePromptEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
+        proxy.EnvelopedEventReceived += env =>
+        {
+            if (env.Event is RemotePromptEvent rp && rp.Text == "Follow up from phone")
+            {
+                livePromptTcs.TrySetResult(rp);
+            }
+        };
+        proxy.CompleteAttach();
+
+        await runtime.EnqueueOrSendAsync("Follow up from phone", from: "Mobile");
+        var livePrompt = await livePromptTcs.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal("Follow up from phone", livePrompt.Text);
+
+        // AttachAsync on a removed session must fail without resurrecting a zombie runtime in the daemon.
+        await serverHost.RemoveAsync("mobile-chat-1");
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            client.AttachAsync("mobile-chat-1", AgentBackends.ClaudeCode).WaitAsync(TimeSpan.FromSeconds(3)));
+        Assert.Null(serverHost.Find("mobile-chat-1"));
+    }
+
     private sealed class FakeDaemonBackend : IAgentBackend, ISteerableBackend
     {
         public string DisplayName => "Fake Daemon";

@@ -91,6 +91,15 @@ public sealed record DaemonNotifyPayload(string Key, string? SessionId, string T
 
 public sealed record DaemonShowFilePayload(string Key, string? SessionId, string Path, string? Caption);
 
+public sealed record DaemonSessionActivityPayload(
+    string Key,
+    string Backend,
+    string? SessionId,
+    string? WorkingDirectory,
+    bool IsProcessRunning,
+    bool IsTurnRunning,
+    DateTime LastActivityUtc);
+
 public sealed record DaemonHelloPayload(int ProtocolVersion, string DaemonVersion, int ProcessId);
 
 public sealed record DaemonStartResult(bool StartedFresh, long ProcessGeneration, DaemonSnapshotPayload Snapshot);
@@ -222,6 +231,7 @@ public sealed record DaemonServerFrame
     public string? SyncedSessionId { get; init; }
     public DaemonNotifyPayload? Notify { get; init; }
     public DaemonShowFilePayload? ShowFile { get; init; }
+    public DaemonSessionActivityPayload? SessionActivity { get; init; }
 }
 
 /// <summary>
@@ -297,6 +307,7 @@ public static class DaemonEventCodec
 [JsonSerializable(typeof(DaemonSessionSyncInfo))]
 [JsonSerializable(typeof(DaemonNotifyPayload))]
 [JsonSerializable(typeof(DaemonShowFilePayload))]
+[JsonSerializable(typeof(DaemonSessionActivityPayload))]
 [JsonSerializable(typeof(DaemonEventWire))]
 [JsonSerializable(typeof(AgentStartOptions))]
 [JsonSerializable(typeof(PromptImage))]

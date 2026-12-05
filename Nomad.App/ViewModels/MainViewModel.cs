@@ -74,9 +74,11 @@ public sealed partial class MainViewModel : ObservableObject
         if ((settings.UseBackgroundDaemon && !dev.IsActive && DaemonLauncher.FindExecutable() is not null) || dev.UseDaemon)
         {
             var pipeName = string.IsNullOrWhiteSpace(dev.DaemonPipeName) ? DaemonProtocol.DefaultPipeName() : dev.DaemonPipeName;
-            SessionHost = new DaemonSessionHost(
+            var daemonHost = new DaemonSessionHost(
                 pipeName,
                 autoStarter: () => DaemonLauncher.TryStart(pipeName, settingsPath, dev.LogPath));
+            daemonHost.SessionActivityReceived += OnDaemonSessionActivity;
+            SessionHost = daemonHost;
         }
         else
         {
@@ -1281,6 +1283,11 @@ public sealed partial class MainViewModel : ObservableObject
         if (_open.TryGetValue(item.SessionId, out var live))
         {
             Current = live;
+            if (SessionHost is DaemonSessionHost && !live.IsTurnRunning)
+            {
+                _ = SyncOpenSessionIfStaleAsync(live, item);
+            }
+
             return;
         }
 
@@ -1873,10 +1880,17 @@ public sealed partial class MainViewModel : ObservableObject
     public partial bool ShowSessionsSkeleton { get; set; }
 
     /// <summary>
-    /// The window came to the front: names changed meanwhile (from the Claude app, say) show without waiting for a turn.
+    /// The window came to the front: names changed meanwhile (from the Claude app, say) show without waiting for a turn,
+    /// and in daemon mode any phone-driven sessions are reattached or reloaded if newer on disk.
     /// </summary>
     public void OnWindowActivated()
     {
+        if (SessionHost is DaemonSessionHost)
+        {
+            _ = SyncDaemonOnResumeAsync();
+            return;
+        }
+
         // Before the start's own scan, a second one would cancel it.
         if (_lastRefreshUtc != default && DateTime.UtcNow - _lastRefreshUtc > TimeSpan.FromSeconds(30))
             _ = RefreshSessionsAsync();
@@ -3753,9 +3767,265 @@ public sealed partial class MainViewModel : ObservableObject
         }
     }
 
+    private readonly HashSet<string> _daemonAttaching = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, SessionViewModel> _daemonSessionsByKey = new(StringComparer.Ordinal);
+    private bool _daemonRefreshScheduled;
+    private bool _daemonSyncingOnResume;
+
+    private void OnDaemonSessionActivity(DaemonSessionActivityPayload activity)
+    {
+        if (_shuttingDown)
+        {
+            return;
+        }
+
+        Dispatcher.UIThread.Post(() => _ = HandleDaemonSessionActivityAsync(activity));
+    }
+
+    private async Task HandleDaemonSessionActivityAsync(DaemonSessionActivityPayload activity)
+    {
+        if (_shuttingDown || SessionHost is not DaemonSessionHost daemonHost)
+        {
+            return;
+        }
+
+        try
+        {
+            if (activity.IsProcessRunning)
+            {
+                var alreadyAttached = (_daemonSessionsByKey.TryGetValue(activity.Key, out var byKey) && byKey.IsAttachedToRuntime(activity.Key))
+                    || _open.Values.Any(s => s.IsAttachedToRuntime(activity.Key))
+                    || Current.IsAttachedToRuntime(activity.Key);
+                if (!alreadyAttached)
+                {
+                    await AttachDaemonSessionAsync(
+                        daemonHost,
+                        activity.Key,
+                        activity.Backend,
+                        activity.SessionId,
+                        activity.WorkingDirectory);
+                }
+            }
+            else
+            {
+                _daemonSessionsByKey.Remove(activity.Key);
+                if (!activity.IsTurnRunning
+                    && activity.SessionId is { } sid
+                    && _open.TryGetValue(sid, out var stale)
+                    && !stale.IsAttachedToRuntime(activity.Key)
+                    && !stale.IsTurnRunning)
+                {
+                    await ReloadOpenSessionIfStaleAsync(stale, forceReload: true);
+                }
+            }
+
+            if (!activity.IsTurnRunning || (activity.SessionId is { } newSid && FindItem(newSid) is null))
+            {
+                ScheduleDaemonRefresh();
+            }
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    private void ScheduleDaemonRefresh()
+    {
+        if (_shuttingDown || _daemonRefreshScheduled)
+        {
+            return;
+        }
+
+        _daemonRefreshScheduled = true;
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(750).ConfigureAwait(false);
+            Dispatcher.UIThread.Post(() =>
+            {
+                _daemonRefreshScheduled = false;
+                if (!_shuttingDown && _lastRefreshUtc != default)
+                {
+                    _ = RefreshSessionsAsync();
+                }
+            });
+        });
+    }
+
+    private async Task SyncDaemonOnResumeAsync()
+    {
+        if (_shuttingDown || _daemonSyncingOnResume || _lastRefreshUtc == default)
+        {
+            return;
+        }
+
+        _daemonSyncingOnResume = true;
+        try
+        {
+            if (DateTime.UtcNow - _lastRefreshUtc > TimeSpan.FromSeconds(2))
+            {
+                await RefreshSessionsAsync();
+            }
+
+            await ReattachDaemonSessionsAsync();
+            await ReloadOpenSessionIfStaleAsync(Current);
+        }
+        catch (Exception)
+        {
+        }
+        finally
+        {
+            _daemonSyncingOnResume = false;
+        }
+    }
+
+    private async Task SyncOpenSessionIfStaleAsync(SessionViewModel session, SessionListItemViewModel item)
+    {
+        if (_shuttingDown || SessionHost is not DaemonSessionHost daemonHost || session.IsTurnRunning)
+        {
+            return;
+        }
+
+        try
+        {
+            var remote = await daemonHost.FetchRemoteSnapshotsAsync();
+            var running = remote.FirstOrDefault(s =>
+                s.IsProcessRunning && string.Equals(s.SessionId, item.SessionId, StringComparison.Ordinal));
+            if (running is not null && !session.IsAttachedToRuntime(running.Key))
+            {
+                await AttachDaemonSessionAsync(
+                    daemonHost,
+                    running.Key,
+                    running.Backend,
+                    running.SessionId,
+                    running.WorkingDirectory);
+                return;
+            }
+
+            await ReloadOpenSessionIfStaleAsync(session, item);
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    private async Task ReloadOpenSessionIfStaleAsync(
+        SessionViewModel session,
+        SessionListItemViewModel? item = null,
+        bool forceReload = false)
+    {
+        if (_shuttingDown || session.IsTurnRunning || session.IsLoadingHistory || session.SessionId is not { } sid)
+        {
+            return;
+        }
+
+        item ??= FindItem(sid);
+        if (item is not { IsStored: true })
+        {
+            return;
+        }
+
+        var stale = forceReload || item.LastActivityUtc > session.LastActivityUtc.AddSeconds(1);
+        if (!stale && !string.IsNullOrEmpty(item.FilePath) && File.Exists(item.FilePath))
+        {
+            try
+            {
+                stale = File.GetLastWriteTimeUtc(item.FilePath) > session.LastActivityUtc.AddSeconds(1);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+
+        if (!stale)
+        {
+            return;
+        }
+
+        session.IsLoadingHistory = true;
+        await LoadHistoryAsync(session, item);
+    }
+
+    private async Task AttachDaemonSessionAsync(
+        DaemonSessionHost daemonHost,
+        string key,
+        string backend,
+        string? sessionId,
+        string? workingDirectory)
+    {
+        if (!_daemonAttaching.Add(key))
+        {
+            return;
+        }
+
+        try
+        {
+            if (_daemonSessionsByKey.TryGetValue(key, out var existingByKey) && existingByKey.IsAttachedToRuntime(key))
+            {
+                if (sessionId is { } knownSid && !_open.ContainsKey(knownSid))
+                {
+                    _open[knownSid] = existingByKey;
+                }
+
+                return;
+            }
+
+            SessionViewModel? session = null;
+            if (sessionId is { } sid)
+            {
+                if (_open.TryGetValue(sid, out session))
+                {
+                    if (session.IsAttachedToRuntime(key))
+                    {
+                        return;
+                    }
+
+                    if (!session.IsTurnRunning && FindItem(sid) is { IsStored: true } storedItem)
+                    {
+                        session.IsLoadingHistory = true;
+                        await LoadHistoryAsync(session, storedItem);
+                    }
+                }
+                else
+                {
+                    var item = _all.FirstOrDefault(i => string.Equals(i.SessionId, sid, StringComparison.Ordinal));
+                    if (item is not null)
+                    {
+                        session = CreateStoredSession(item);
+                        await LoadHistoryAsync(session, item);
+                    }
+                    else
+                    {
+                        session = new SessionViewModel(this, workingDirectory, backend);
+                        _open[sid] = session;
+                    }
+                }
+            }
+            else
+            {
+                session = new SessionViewModel(this, workingDirectory, backend);
+            }
+
+            var (runtime, snapshot) = await daemonHost.AttachAsync(key, backend);
+            session.AttachToRunningRuntime(runtime, snapshot);
+            _daemonSessionsByKey[key] = session;
+            if (session.SessionId is { } attachedId)
+            {
+                _open[attachedId] = session;
+            }
+        }
+        catch (Exception)
+        {
+            // Individual session ended while reattaching; continue reattaching the rest.
+        }
+        finally
+        {
+            _daemonAttaching.Remove(key);
+        }
+    }
+
     /// <summary>
     /// When running in background-daemon mode, discovers sessions already alive in <c>Nomad.Daemon</c>
-    /// and reattaches view models to them so active turns survive desktop restarts.
+    /// and reattaches view models to them so active turns survive desktop restarts and stay synced with mobile.
     /// </summary>
     public async Task ReattachDaemonSessionsAsync()
     {
@@ -3782,42 +4052,12 @@ public sealed partial class MainViewModel : ObservableObject
                 continue;
             }
 
-            try
-            {
-                SessionViewModel? session = null;
-                if (summary.SessionId is { } sid)
-                {
-                    if (!_open.TryGetValue(sid, out session))
-                    {
-                        var item = _all.FirstOrDefault(i => string.Equals(i.SessionId, sid, StringComparison.Ordinal));
-                        if (item is not null)
-                        {
-                            session = CreateStoredSession(item);
-                            await LoadHistoryAsync(session, item);
-                        }
-                        else
-                        {
-                            session = new SessionViewModel(this, summary.WorkingDirectory, summary.Backend);
-                            _open[sid] = session;
-                        }
-                    }
-                }
-                else
-                {
-                    session = new SessionViewModel(this, summary.WorkingDirectory, summary.Backend);
-                }
-
-                var (runtime, snapshot) = await daemonHost.AttachAsync(summary.Key, summary.Backend);
-                session.AttachToRunningRuntime(runtime, snapshot);
-                if (session.SessionId is { } attachedId)
-                {
-                    _open[attachedId] = session;
-                }
-            }
-            catch (Exception)
-            {
-                // Individual session ended while reattaching; continue reattaching the rest.
-            }
+            await AttachDaemonSessionAsync(
+                daemonHost,
+                summary.Key,
+                summary.Backend,
+                summary.SessionId,
+                summary.WorkingDirectory);
         }
     }
 
@@ -3826,6 +4066,12 @@ public sealed partial class MainViewModel : ObservableObject
     public async Task ShutdownAsync(bool stopDaemon = false)
     {
         _shuttingDown = true;
+        if (SessionHost is DaemonSessionHost daemonHost)
+        {
+            daemonHost.SessionActivityReceived -= OnDaemonSessionActivity;
+        }
+
+        _daemonSessionsByKey.Clear();
         _idleTimer.Stop();
         _usageTimer.Stop();
         _phoneTimer.Stop();

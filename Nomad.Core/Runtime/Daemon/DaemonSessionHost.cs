@@ -47,6 +47,9 @@ public sealed class DaemonSessionHost : ISessionHost
     /// <summary>Raised when a daemon-hosted chat calls <c>send_file</c>.</summary>
     public event Action<DaemonShowFilePayload>? ShowFileRequested;
 
+    /// <summary>Raised when any daemon-hosted session starts, receives a prompt, finishes a turn, or exits.</summary>
+    public event Action<DaemonSessionActivityPayload>? SessionActivityReceived;
+
     public async Task<DaemonHubState> GetHubStateAsync(CancellationToken cancellationToken = default)
     {
         var resp = await SendAsync(new DaemonRequest { Method = "get_hub_state" }, cancellationToken).ConfigureAwait(false);
@@ -227,8 +230,20 @@ public sealed class DaemonSessionHost : ISessionHost
         CancellationToken cancellationToken = default)
     {
         var runtime = (DaemonSessionRuntime)GetOrCreate(key, backend);
-        var snapshot = await runtime.SubscribeAsync(afterSequence, cancellationToken).ConfigureAwait(false);
-        return (runtime, snapshot);
+        try
+        {
+            var snapshot = await runtime.SubscribeAsync(afterSequence, attachOnly: true, cancellationToken).ConfigureAwait(false);
+            return (runtime, snapshot);
+        }
+        catch
+        {
+            if (!runtime.IsProcessRunning)
+            {
+                _runtimes.TryRemove(new KeyValuePair<string, DaemonSessionRuntime>(key, runtime));
+            }
+
+            throw;
+        }
     }
 
     public async Task RemoveAsync(string key)
@@ -508,6 +523,10 @@ public sealed class DaemonSessionHost : ISessionHost
                 else if (frame.Kind == "show_file" && frame.ShowFile is { } showFile)
                 {
                     ShowFileRequested?.Invoke(showFile);
+                }
+                else if (frame.Kind == "session_activity" && frame.SessionActivity is { } activity)
+                {
+                    SessionActivityReceived?.Invoke(activity);
                 }
             }
         }

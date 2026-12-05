@@ -3740,6 +3740,11 @@ public sealed partial class SessionViewModel : ObservableObject
         }
 
         Items.Clear();
+        _calls.Clear();
+        _groupOfCall.Clear();
+        _blocks.Clear();
+        _openGroup = null;
+        _unseen = null;
         _heldSuggestions.Clear();
         _historyCount = 0;
         AppendHistory(history, summary.LastActivityUtc);
@@ -4253,12 +4258,20 @@ public sealed partial class SessionViewModel : ObservableObject
         ExtraArguments = _main.Dev.ExtraCliArguments,
     };
 
+    public bool IsAttachedToRuntime(string key) =>
+        _backend is ISessionRuntime rt && string.Equals(rt.Key, key, StringComparison.Ordinal);
+
     /// <summary>
     /// Reattaches this view model to a session already running inside an external daemon, replaying
     /// any buffered in-flight turn events so streaming output and pending permissions resume seamlessly.
     /// </summary>
     public void AttachToRunningRuntime(ISessionRuntime runtime, SessionSnapshot snapshot)
     {
+        if (_backend is ISessionRuntime previous && !ReferenceEquals(previous, runtime))
+        {
+            DetachRuntime(previous);
+        }
+
         ChatKey = runtime.Key;
         if (!string.IsNullOrEmpty(snapshot.SessionId) && SessionId is null)
         {
@@ -4339,8 +4352,8 @@ public sealed partial class SessionViewModel : ObservableObject
     private void TrimPartialInFlightTurn(IReadOnlyList<SessionEventEnvelope> buffered)
     {
         var turnStart = buffered.Select(e => e.Event).OfType<TurnStartedEvent>().FirstOrDefault();
-        var remoteStart = turnStart is null ? buffered.Select(e => e.Event).OfType<RemotePromptEvent>().FirstOrDefault() : null;
-        var promptText = turnStart?.Prompt ?? remoteStart?.Text;
+        var remoteStart = buffered.Select(e => e.Event).OfType<RemotePromptEvent>().FirstOrDefault();
+        var promptText = remoteStart?.Text ?? turnStart?.Prompt;
         if (promptText is null)
         {
             return;
