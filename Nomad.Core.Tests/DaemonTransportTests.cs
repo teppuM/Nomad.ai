@@ -3,6 +3,8 @@ using Nomad.Core.Agents;
 using Nomad.Core.Protocol;
 using Nomad.Core.Runtime;
 using Nomad.Core.Runtime.Daemon;
+using Nomad.Core.Sessions;
+using Nomad.Core.Settings;
 
 namespace Nomad.Core.Tests;
 
@@ -296,6 +298,81 @@ public sealed class DaemonTransportTests
         Assert.Null(serverHost.Find("mobile-chat-1"));
     }
 
+    [Fact]
+    public async Task DaemonChatDirectory_lists_real_titles_and_sends_by_exact_title()
+    {
+        var sentToB = new List<string>();
+        var backends = new Dictionary<string, FakeDaemonBackend>(StringComparer.Ordinal);
+        await using var host = new SessionHost(backendFactory: _ =>
+        {
+            var fb = new FakeDaemonBackend();
+            backends["b" + backends.Count] = fb;
+            return fb;
+        });
+
+        var runtimeA = (SessionRuntime)host.GetOrCreate("key-a", AgentBackends.ClaudeCode);
+        await runtimeA.EnsureStartedAsync(new AgentStartOptions { WorkingDirectory = "E:/Work", ResumeSessionId = "sess-a" });
+        backends["b0"].Emit(new SessionStartedEvent("sess-a", "opus", "E:/Work", "default", [], "1.0"));
+
+        var runtimeB = (SessionRuntime)host.GetOrCreate("key-b", AgentBackends.Antigravity);
+        await runtimeB.EnsureStartedAsync(new AgentStartOptions { WorkingDirectory = "E:/Work", ResumeSessionId = "sess-b" });
+        backends["b1"].OnSend = text => sentToB.Add(text);
+        backends["b1"].Emit(new SessionStartedEvent("sess-b", "gemini", "E:/Work", "default", [], "1.0"));
+
+        var titles = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["sess-a"] = "Conversion Primary",
+            ["sess-b"] = "Vehicle Decks",
+        };
+        var directory = new DaemonChatDirectory(host, (id, _, _) => titles.GetValueOrDefault(id, id));
+
+        // ListAsync returns real titles, excluding the caller.
+        var list = await directory.ListAsync("key-a");
+        var entry = Assert.Single(list);
+        Assert.Equal("sess-b", entry.Id);
+        Assert.Equal("Vehicle Decks", entry.Title);
+
+        // SendAsync matches by exact title (case-insensitive) and stamps the sender's real title.
+        var reply = await directory.SendAsync("key-a", "vehicle decks", "Please check the hull mesh.");
+        Assert.Contains("\"Vehicle Decks\"", reply);
+        var delivered = Assert.Single(sentToB);
+        Assert.Contains("Conversion Primary", delivered);
+        Assert.Contains("Please check the hull mesh.", delivered);
+
+        // Ambiguous duplicate titles ask the caller to use an id from list_chats.
+        var runtimeC = (SessionRuntime)host.GetOrCreate("key-c", AgentBackends.ClaudeCode);
+        await runtimeC.EnsureStartedAsync(new AgentStartOptions { WorkingDirectory = "E:/Work", ResumeSessionId = "sess-c" });
+        backends["b2"].Emit(new SessionStartedEvent("sess-c", "opus", "E:/Work", "default", [], "1.0"));
+        titles["sess-c"] = "Vehicle Decks";
+
+        var ex = await Assert.ThrowsAsync<ChatMessageException>(() => directory.SendAsync("key-a", "Vehicle Decks", "hi"));
+        Assert.Contains("2 chats are titled", ex.Message);
+
+        // CreateTitleResolver reads Antigravity titles from settings.json and picks up renames.
+        var tempDir = Path.Combine(Path.GetTempPath(), "nomad-title-test-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var settingsPath = Path.Combine(tempDir, "settings.json");
+            var settings = new NomadSettings();
+            settings.AntigravitySessions["sess-agy"] = new SessionSummary("sess-agy", "", "E:/Work", "Initial Title", DateTime.UtcNow, 0, Backend: AgentBackends.Antigravity);
+            SettingsStore.Save(settings, settingsPath);
+
+            var resolver = DaemonChatDirectory.CreateTitleResolver(new SessionStore(), settingsPath);
+            Assert.Equal("Initial Title", resolver("sess-agy", AgentBackends.Antigravity, "E:/Work"));
+
+            // Ensure write timestamp advances before saving a rename.
+            settings.AntigravitySessions["sess-agy"] = new SessionSummary("sess-agy", "", "E:/Work", "Renamed Title", DateTime.UtcNow, 0, Backend: AgentBackends.Antigravity);
+            SettingsStore.Save(settings, settingsPath);
+            File.SetLastWriteTimeUtc(settingsPath, DateTime.UtcNow.AddSeconds(2));
+            Assert.Equal("Renamed Title", resolver("sess-agy", AgentBackends.Antigravity, "E:/Work"));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
     private sealed class FakeDaemonBackend : IAgentBackend, ISteerableBackend
     {
         public string DisplayName => "Fake Daemon";
@@ -323,7 +400,13 @@ public sealed class DaemonTransportTests
             return Task.CompletedTask;
         }
 
-        public Task SendPromptAsync(string text, string? uuid = null, IReadOnlyList<PromptImage>? images = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Action<string>? OnSend { get; set; }
+
+        public Task SendPromptAsync(string text, string? uuid = null, IReadOnlyList<PromptImage>? images = null, CancellationToken cancellationToken = default)
+        {
+            OnSend?.Invoke(text);
+            return Task.CompletedTask;
+        }
         public Task SteerAsync(string text, IReadOnlyList<PromptImage>? images, string uuid, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
         public Task RespondAsync(PermissionRequest request, PermissionDecision decision, CancellationToken cancellationToken = default)
